@@ -1002,8 +1002,21 @@
         (el) => isLeaf(el) && CONFIG.otherTaskPattern.test(leafText(el)) && isVisible(el)
       );
     let otherTaskSince = 0;
+    let otherTaskDebugged = false;
     const checkOtherTask = () => {
       if (!CONFIG.resumeOtherTask || !licensed()) return;
+      const visibleNow = otherTaskVisible();
+      if (visibleNow && !otherTaskDebugged) {
+        otherTaskDebugged = true;
+        alert(
+          'DEBUG otherTask: visible=' + visibleNow +
+          ' openBtn=' + !!findOpenOtherTaskButton() +
+          ' verifying=' + verifying +
+          ' verifyFlag=' + !!readFlag(VERIFY_KEY) +
+          ' returnFlag=' + !!readFlag(RETURN_KEY) +
+          ' igTab=' + !!igTab
+        );
+      }
       if (verifying || readFlag(VERIFY_KEY) || readFlag(RETURN_KEY) || igTab) {
         otherTaskSince = 0;
         return;
