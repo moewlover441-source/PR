@@ -20,7 +20,7 @@
     autoVerify: true,      // quay lại pr.social thì tự bấm "Kiểm tra lượt theo dõi của tôi"
     waitTimeoutMs: 15000,  // chờ danh sách nhiệm vụ
     startTimeoutMs: 25000,  // chờ nút Bắt đầu
-    linkTimeoutMs: 10000,  // chờ nút mở link sau khi Bắt đầu
+    linkTimeoutMs: 20000,  // chờ nút mở link sau khi Bắt đầu
     verifyTimeoutMs: 10000,// chờ nút Kiểm tra khi quay lại
 
     // ---- instagram.com (chữ lấy từ screenshot 4) ----
@@ -145,12 +145,19 @@
     return diff === 0;
   };
 
+  const validDeviceId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(id);
   const getDeviceId = () => {
-    let id = GM_getValue(DEVICE_KEY, null);
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(id)) {
-      id = randomHex(16);
-      GM_setValue(DEVICE_KEY, id);
+    let id = null;
+    try { id = GM_getValue(DEVICE_KEY, null); } catch (e) {}
+    try { if (!validDeviceId(id)) id = localStorage.getItem(DEVICE_KEY); } catch (e) {}
+    if (!validDeviceId(id)) {
+      const m = document.cookie.match(new RegExp('(?:^|; )' + DEVICE_KEY + '=([^;]+)'));
+      id = m ? m[1] : null;
     }
+    if (!validDeviceId(id)) id = randomHex(16);
+    try { GM_setValue(DEVICE_KEY, id); } catch (e) {}
+    try { localStorage.setItem(DEVICE_KEY, id); } catch (e) {}
+    try { document.cookie = DEVICE_KEY + '=' + id + '; max-age=315360000; path=/; SameSite=Lax'; } catch (e) {}
     return id;
   };
 
@@ -621,6 +628,21 @@
       );
     const soldOutWithNext = () => (soldOutVisible() && findNextButton() ? { kind: 'soldout' } : null);
 
+    const launchLink = async (el) => {
+      soldOutStreak = 0;
+      await sleep(CONFIG.stepDelayMs);
+      if (CONFIG.autoFollow) armFollow();
+      GM_setValue(RETURN_KEY, { ts: Date.now() });
+      const igHref = el.tagName === 'A' ? el.href : '';
+      if (CONFIG.openInNewTab && igHref && /instagram\.com/i.test(igHref) && typeof GM_openInTab === 'function') {
+        dbg('[pr.social] mở Instagram bằng tab mới, giữ nguyên tab pr.social:', igHref);
+        igTab = GM_openInTab(igHref, { active: true, insert: true, setParent: true });
+      } else {
+        dbg('[pr.social] bấm nút mở link:', el.tagName, el.href || '');
+        el.click();
+      }
+    };
+
     const continueFlow = async () => {
       let again = false;
       try {
@@ -673,18 +695,7 @@
           if (nextBtn && (await clickNextUntilGone(nextBtn))) again = true;
           return;
         }
-        soldOutStreak = 0;
-        await sleep(CONFIG.stepDelayMs);
-        if (CONFIG.autoFollow) armFollow();
-        GM_setValue(RETURN_KEY, { ts: Date.now() });
-        const igHref = outcome.el.tagName === 'A' ? outcome.el.href : '';
-        if (CONFIG.openInNewTab && igHref && /instagram\.com/i.test(igHref) && typeof GM_openInTab === 'function') {
-          dbg('[pr.social] mở Instagram bằng tab mới, giữ nguyên tab pr.social:', igHref);
-          igTab = GM_openInTab(igHref, { active: true, insert: true, setParent: true });
-        } else {
-          dbg('[pr.social] bấm nút mở link:', outcome.el.tagName, outcome.el.href || '');
-          outcome.el.click();
-        }
+        await launchLink(outcome.el);
       } finally {
         running = false;
         if (again) startCurrent();
@@ -695,6 +706,51 @@
       if (running || !licensed()) return;
       running = true;
       continueFlow();
+    };
+
+    const resumeCurrent = async () => {
+      if (running || verifying || !licensed()) return;
+      running = true;
+      let again = false;
+      try {
+        setStatus('Tiếp tục nhiệm vụ đã mở (chờ link, Kiểm tra hoặc Nhiệm vụ tiếp theo)');
+        const found = await waitFor(
+          () => {
+            const sold = soldOutWithNext();
+            if (sold) return sold;
+            const l = findOpenLinkButton();
+            if (l) return { kind: 'link', el: l };
+            if (findVerifyButton()) return { kind: 'verify' };
+            const n = findNextButton();
+            return n ? { kind: 'next', el: n } : null;
+          },
+          CONFIG.linkTimeoutMs,
+          'nút mở link, Kiểm tra hoặc Nhiệm vụ tiếp theo của nhiệm vụ đã mở'
+        );
+        if (!found) return;
+        dbg('[pr.social] tiếp tục nhiệm vụ đã mở, gặp:', found.kind);
+        if (found.kind === 'link') {
+          await launchLink(found.el);
+          return;
+        }
+        if (found.kind === 'verify') {
+          GM_setValue(VERIFY_KEY, { ts: Date.now() });
+          runVerify();
+          return;
+        }
+        if (found.kind === 'soldout') {
+          soldOutStreak += 1;
+          if (soldOutStreak > CONFIG.maxSoldOutStreak) {
+            reportError('Hết chỗ liên tiếp ' + CONFIG.maxSoldOutStreak + ' lần, đã dừng');
+            return;
+          }
+        }
+        const nextBtn = findNextButton();
+        if (nextBtn && (await clickNextUntilGone(nextBtn))) again = true;
+      } finally {
+        running = false;
+        if (again) startCurrent();
+      }
     };
 
     const runOnce = () => {
@@ -985,8 +1041,8 @@
       dbg('[pr.social] không thể bắt đầu nhiệm vụ, bấm Thử lại, lần ' + (n + 1) + '/' + CONFIG.startErrorMaxRetries);
       setStatus('Không thể bắt đầu nhiệm vụ, đang bấm Thử lại (' + (n + 1) + '/' + CONFIG.startErrorMaxRetries + ')');
       retryBtn.click();
+      setTimeout(resumeCurrent, 1500);
     };
-    setInterval(checkStartError, 500);
 
     // ---- "Bạn đang làm một nhiệm vụ khác": tự bấm "Mở nhiệm vụ đó" ----
     const findOpenOtherTaskButton = () => {
@@ -1002,21 +1058,8 @@
         (el) => isLeaf(el) && CONFIG.otherTaskPattern.test(leafText(el)) && isVisible(el)
       );
     let otherTaskSince = 0;
-    let otherTaskDebugged = false;
     const checkOtherTask = () => {
       if (!CONFIG.resumeOtherTask || !licensed()) return;
-      const visibleNow = otherTaskVisible();
-      if (visibleNow && !otherTaskDebugged) {
-        otherTaskDebugged = true;
-        alert(
-          'DEBUG otherTask: visible=' + visibleNow +
-          ' openBtn=' + !!findOpenOtherTaskButton() +
-          ' verifying=' + verifying +
-          ' verifyFlag=' + !!readFlag(VERIFY_KEY) +
-          ' returnFlag=' + !!readFlag(RETURN_KEY) +
-          ' igTab=' + !!igTab
-        );
-      }
       if (verifying || readFlag(VERIFY_KEY) || readFlag(RETURN_KEY) || igTab) {
         otherTaskSince = 0;
         return;
@@ -1049,8 +1092,8 @@
       dbg('[pr.social] đang làm nhiệm vụ khác, bấm Mở nhiệm vụ đó, lần ' + (n + 1) + '/' + CONFIG.otherTaskMaxClicks);
       setStatus('Đang làm nhiệm vụ khác, mở lại nhiệm vụ đó (' + (n + 1) + '/' + CONFIG.otherTaskMaxClicks + ')');
       openBtn.click();
+      setTimeout(resumeCurrent, 1500);
     };
-    setInterval(checkOtherTask, 500);
 
     // ---- "Bạn đã nhận nhiệm vụ này rồi": tải lại trang, tự chạy lại từ đầu ----
     // Không tải lại khi đang kiểm tra, đang có cờ trao tay, hoặc đã có nút mở link / Kiểm tra / Nhiệm vụ tiếp theo.
@@ -1101,7 +1144,33 @@
       setStatus('Đã nhận nhiệm vụ này rồi, tải lại trang (' + (n + 1) + '/' + CONFIG.alreadyClaimedMaxReloads + ')');
       setTimeout(() => location.reload(), CONFIG.stepDelayMs);
     };
-    setInterval(checkAlreadyClaimed, 500);
+
+    let pageTextCache = '';
+    let pageDirty = true;
+    new MutationObserver(() => {
+      pageDirty = true;
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    const tick = () => {
+      if (pageDirty) {
+        pageDirty = false;
+        pageTextCache = (document.body.textContent || '').normalize('NFC').toLowerCase();
+      }
+      const has = (needle) => pageTextCache.includes(needle);
+      if (has('không thể bắt đầu nhiệm vụ')) checkStartError();
+      else startErrSince = 0;
+      if (has('bạn đang làm một nhiệm vụ khác')) checkOtherTask();
+      else otherTaskSince = 0;
+      if (has('bạn đã nhận nhiệm vụ này rồi')) checkAlreadyClaimed();
+      else claimedSince = 0;
+      const btn = document.getElementById('pr-top-task-btn');
+      if (btn) {
+        const hide =
+          (has('nhiệm vụ tiếp theo') && !!findNextButton()) ||
+          (has('kiểm tra lượt theo dõi') && !!findVerifyButton());
+        btn.style.display = hide ? 'none' : '';
+      }
+    };
+    setInterval(tick, 500);
 
     // ---- báo cho pr.social là tab này vẫn đang hiện ----
     const installPresence = () => {
@@ -1143,17 +1212,12 @@
       if (runOnce()) autoDone = true;
     };
 
-    setInterval(() => {
-      const b = document.getElementById('pr-top-task-btn');
-      if (b) b.style.display = findNextButton() || findVerifyButton() ? 'none' : '';
-    }, 500);
-
     licenseHooks.onActive = () => {
       addButton();
       runVerify();
       tryAuto();
     };
-    dbg('pr.social khởi động v0.7.5, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
+    dbg('pr.social khởi động v0.8.0, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
     addButton();
     runVerify();
     const started = Date.now();
@@ -1173,6 +1237,7 @@
     if (!CONFIG.autoFollow) return;
     if (!licensed()) {
       dbg('instagram: chưa có key hợp lệ, không chạy');
+      licenseHooks.onActive = () => runInstagram();
       return;
     }
 
@@ -1280,7 +1345,7 @@
         );
       followed = !!(await confirmFollow());
       if (!followed) {
-        const again = findFollowButton(true);
+        const again = findFollowButton(messageVisible());
         if (again) {
           dbg('[pr.social] chưa thấy Đang theo dõi, bấm Theo dõi lại:', pending.user);
           again.click();
