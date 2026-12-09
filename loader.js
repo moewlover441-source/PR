@@ -5,26 +5,26 @@
   const CACHE_TS_KEY = 'wrapperCachedLogicTs';
   const TIMEOUT_MS = 10000;
 
-  console.log('[loader] bắt đầu, URL trang=' + location.href);
+  alert('LOADER: bắt đầu, URL trang=' + location.href);
 
   const run = (code, source) => {
-    console.log('[loader] chuẩn bị chạy bản logic (' + source + '), dài ' + code.length + ' ký tự');
+    alert('LOADER: chuẩn bị chạy bản logic (' + source + '), dài ' + code.length + ' ký tự');
     try {
       (0, eval)(code);
-      console.log('[loader] đã chạy xong bản logic (' + source + ')');
+      alert('LOADER: đã chạy xong bản logic (' + source + ') KHÔNG lỗi');
     } catch (e) {
-      console.error('[loader] lỗi khi chạy bản logic (' + source + '):', e && e.message, e && e.stack);
+      alert('LOADER LỖI khi chạy (' + source + '): ' + (e && e.message));
     }
   };
 
   const runFromCache = (reason) => {
     const cached = GM_getValue(CACHE_KEY, '');
     if (!cached) {
-      console.error('[loader] ' + reason + ', không có bản lưu cũ để chạy tạm');
+      alert('LOADER: ' + reason + ' — KHÔNG có bản lưu cũ để chạy tạm');
       return;
     }
     const ts = GM_getValue(CACHE_TS_KEY, 0);
-    console.warn('[loader] ' + reason + ', chạy tạm bản lưu từ ' + new Date(ts).toLocaleString());
+    alert('LOADER: ' + reason + ' — chạy tạm bản lưu từ ' + new Date(ts).toLocaleString());
     run(cached, 'cache cũ');
   };
 
@@ -34,7 +34,7 @@
     headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
     timeout: TIMEOUT_MS,
     onload: (res) => {
-      console.log('[loader] tải GitHub xong, HTTP ' + res.status + ', dài ' + (res.responseText || '').length);
+      alert('LOADER: tải GitHub xong, HTTP ' + res.status + ', dài ' + (res.responseText || '').length);
       if (res.status !== 200 || !res.responseText || res.responseText.length < 100) {
         runFromCache('tải GitHub trả về HTTP ' + res.status + ' hoặc nội dung bất thường');
         return;
@@ -44,7 +44,7 @@
       run(res.responseText, 'bản mới từ GitHub');
     },
     onerror: (e) => {
-      console.error('[loader] lỗi mạng khi tải GitHub:', e);
+      alert('LOADER LỖI MẠNG khi tải GitHub: ' + JSON.stringify(e));
       runFromCache('lỗi mạng khi tải GitHub');
     },
     ontimeout: () => runFromCache('hết giờ khi tải GitHub'),
