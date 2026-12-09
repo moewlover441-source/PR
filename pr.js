@@ -609,6 +609,21 @@
     };
 
     let igTab = null; // tab Instagram do GM_openInTab mở, pr.social tự đóng khi có cờ kiểm tra
+    let igTabAt = 0;
+    const igTabAlive = () => {
+      if (!igTab) return false;
+      if (Date.now() - igTabAt > CONFIG.pendingTtlMs) return false;
+      try {
+        if (igTab.closed) {
+          igTab = null;
+          return false;
+        }
+      } catch (e) {
+        igTab = null;
+        return false;
+      }
+      return true;
+    };
     const closeIgTab = () => {
       if (!igTab) return;
       const t = igTab;
@@ -637,6 +652,7 @@
       if (CONFIG.openInNewTab && igHref && /instagram\.com/i.test(igHref) && typeof GM_openInTab === 'function') {
         dbg('[pr.social] mở Instagram bằng tab mới, giữ nguyên tab pr.social:', igHref);
         igTab = GM_openInTab(igHref, { active: true, insert: true, setParent: true });
+        igTabAt = Date.now();
       } else {
         dbg('[pr.social] bấm nút mở link:', el.tagName, el.href || '');
         el.click();
@@ -1009,7 +1025,7 @@
     let startErrSince = 0;
     const checkStartError = () => {
       if (!CONFIG.retryOnStartError || !licensed()) return;
-      if (verifying || readFlag(VERIFY_KEY) || readFlag(RETURN_KEY) || igTab) {
+      if (verifying || readFlag(VERIFY_KEY) || igTabAlive()) {
         startErrSince = 0;
         return;
       }
@@ -1058,17 +1074,34 @@
         (el) => isLeaf(el) && CONFIG.otherTaskPattern.test(leafText(el)) && isVisible(el)
       );
     let otherTaskSince = 0;
+    let lastOtherNote = '';
+    const noteOther = (why) => {
+      if (lastOtherNote === why) return;
+      lastOtherNote = why;
+      dbg('[pr.social] thấy cảnh báo đang làm nhiệm vụ khác nhưng chưa bấm Mở nhiệm vụ đó:', why);
+      setStatus('Thấy cảnh báo nhiệm vụ khác, chưa bấm vì: ' + why);
+    };
     const checkOtherTask = () => {
       if (!CONFIG.resumeOtherTask || !licensed()) return;
-      if (verifying || readFlag(VERIFY_KEY) || readFlag(RETURN_KEY) || igTab) {
+      const blocked = verifying
+        ? 'đang trong bước kiểm tra'
+        : readFlag(VERIFY_KEY)
+          ? 'đang có cờ kiểm tra'
+          : igTabAlive()
+            ? 'tab Instagram vẫn đang mở'
+            : '';
+      if (blocked) {
+        noteOther(blocked);
         otherTaskSince = 0;
         return;
       }
       const openBtn = findOpenOtherTaskButton();
       if (!otherTaskVisible() || !openBtn) {
+        if (otherTaskVisible()) noteOther('không thấy nút Mở nhiệm vụ đó');
         otherTaskSince = 0;
         return;
       }
+      lastOtherNote = '';
       if (!otherTaskSince) {
         otherTaskSince = Date.now();
         return;
@@ -1107,7 +1140,7 @@
       if (!CONFIG.reloadOnAlreadyClaimed || claimedStop || !licensed()) return;
       if (
         isHidden() ||
-        igTab ||
+        igTabAlive() ||
         verifying ||
         readFlag(VERIFY_KEY) ||
         readFlag(RETURN_KEY) ||
@@ -1153,7 +1186,7 @@
     const tick = () => {
       if (pageDirty) {
         pageDirty = false;
-        pageTextCache = (document.body.textContent || '').normalize('NFC').toLowerCase();
+        pageTextCache = (document.body.textContent || '').normalize('NFC').toLowerCase().replace(/\s+/g, ' ');
       }
       const has = (needle) => pageTextCache.includes(needle);
       if (has('không thể bắt đầu nhiệm vụ')) checkStartError();
@@ -1217,7 +1250,7 @@
       runVerify();
       tryAuto();
     };
-    dbg('pr.social khởi động v0.8.0, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
+    dbg('pr.social khởi động v0.8.1, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
     addButton();
     runVerify();
     const started = Date.now();
