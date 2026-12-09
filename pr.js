@@ -9,8 +9,13 @@
     linkUrlPattern: /^(https?:\/\/)?(www\.)?instagram\.com\/\S+/i,
     verifyPattern: /^Kiểm tra lượt theo dõi/i,
     nextPattern: /^Nhiệm vụ tiếp theo/i,
-    soldOutPattern: /^Đã hết chỗ/i,
+    soldOutPattern: /^(Đã hết chỗ|Đã hết nội dung bình luận)/i,
     maxSoldOutStreak: 40,
+
+    pauseOnSafetyBreak: true,
+    safetyBreakPattern: /^Tạm nghỉ để giữ an toàn/i,
+    safetyBreakExtraMs: 60000,
+    safetyBreakReloadMs: 300000,
     autoNext: true,
     fallbackTopTask: true,
     nextTimeoutMs: 20000,
@@ -701,7 +706,7 @@
         if (outcome.kind === 'soldout') {
           soldOutStreak += 1;
           dbg('[pr.social] Đã hết chỗ (lần ' + soldOutStreak + '), bấm Nhiệm vụ tiếp theo');
-          setStatus('Nhiệm vụ hết chỗ, đang đổi nhiệm vụ khác');
+          setStatus('Nhiệm vụ hết chỗ hoặc hết nội dung, đang đổi nhiệm vụ khác');
           if (soldOutStreak > CONFIG.maxSoldOutStreak) {
             dbg('[pr.social] hết chỗ liên tiếp quá nhiều lần, dừng');
             reportError('Hết chỗ liên tiếp ' + CONFIG.maxSoldOutStreak + ' lần, đã dừng');
@@ -718,14 +723,104 @@
       }
     };
 
+    const PAUSE_KEY = 'safetyBreak';
+    const DURATION_RE = /^(?:\d+\s*(?:giờ|phút|giây)\s*)+$/i;
+    const parseDurationSec = (text) => {
+      const t = flat(text).toLowerCase();
+      let sec = 0;
+      let found = false;
+      const units = [[/(\d+)\s*giờ/, 3600], [/(\d+)\s*phút/, 60], [/(\d+)\s*giây/, 1]];
+      for (const [re, mul] of units) {
+        const m = t.match(re);
+        if (m) {
+          sec += Number(m[1]) * mul;
+          found = true;
+        }
+      }
+      return found ? sec : null;
+    };
+    const findSafetyBreak = () => {
+      const title = [...document.querySelectorAll('body *')].find(
+        (el) => isLeaf(el) && CONFIG.safetyBreakPattern.test(leafText(el)) && isVisible(el)
+      );
+      if (!title) return null;
+      let box = title;
+      for (let i = 0; i < 6 && box.parentElement && box.parentElement !== document.body; i++) {
+        box = box.parentElement;
+        const leaves = [...box.querySelectorAll('*')].filter(isLeaf);
+        const durations = leaves.filter((e) => DURATION_RE.test(leafText(e)));
+        if (durations.length === 0) continue;
+        const label = leaves.find((e) => /^Theo dõi\s*[·•\-–]\s*Instagram/i.test(leafText(e)));
+        let pick = durations[0];
+        if (label) {
+          const after = durations.find((d) => label.compareDocumentPosition(d) & Node.DOCUMENT_POSITION_FOLLOWING);
+          if (after) pick = after;
+        }
+        return { sec: parseDurationSec(leafText(pick)) };
+      }
+      return { sec: null };
+    };
+    const readPause = () => {
+      const st = GM_getValue(PAUSE_KEY, null);
+      return st && Number.isFinite(st.until) ? st : null;
+    };
+    const pausedNow = () => {
+      const st = readPause();
+      return !!(st && Date.now() < st.until);
+    };
+    const paused = () => CONFIG.pauseOnSafetyBreak && (pausedNow() || !!findSafetyBreak());
+
+    let pauseReloadTimer = 0;
+    const schedulePauseReload = (until) => {
+      if (pauseReloadTimer) return;
+      const delay = Math.max(1000, Math.min(CONFIG.safetyBreakReloadMs, until - Date.now()));
+      pauseReloadTimer = setTimeout(() => location.reload(), delay);
+    };
+    let lastPauseNote = '';
+    const notePause = (until) => {
+      const mins = Math.max(0, Math.ceil((until - Date.now()) / 60000));
+      const text = 'Tạm nghỉ giữ an toàn tài khoản, còn khoảng ' + mins + ' phút, tự tải lại mỗi 5 phút';
+      if (text === lastPauseNote) return;
+      lastPauseNote = text;
+      setStatus(text);
+    };
+    const checkPause = () => {
+      if (!CONFIG.pauseOnSafetyBreak) return;
+      const hit = findSafetyBreak();
+      const now = Date.now();
+      let st = readPause();
+      if (hit) {
+        const waitMs = hit.sec !== null ? hit.sec * 1000 + CONFIG.safetyBreakExtraMs : CONFIG.safetyBreakReloadMs;
+        const until = now + waitMs;
+        if (!st || now >= st.until || Math.abs(st.until - until) > 120000) {
+          st = { until, seen: now };
+          GM_setValue(PAUSE_KEY, st);
+          dbg('[pr.social] tạm nghỉ giữ an toàn tài khoản, đợi tới', new Date(until).toLocaleTimeString());
+        }
+        notePause(st.until);
+        schedulePauseReload(st.until);
+      } else if (st) {
+        if (now >= st.until) {
+          GM_deleteValue(PAUSE_KEY);
+          lastPauseNote = '';
+          dbg('[pr.social] hết thời gian tạm nghỉ, chạy lại nhiệm vụ');
+          setStatus('Hết thời gian tạm nghỉ, chạy lại nhiệm vụ');
+          tryAuto();
+        } else {
+          notePause(st.until);
+          schedulePauseReload(st.until);
+        }
+      }
+    };
+
     const startCurrent = () => {
-      if (running || !licensed()) return;
+      if (running || !licensed() || paused()) return;
       running = true;
       continueFlow();
     };
 
     const resumeCurrent = async () => {
-      if (running || verifying || !licensed()) return;
+      if (running || verifying || !licensed() || paused()) return;
       running = true;
       let again = false;
       try {
@@ -772,6 +867,7 @@
     const runOnce = () => {
       if (!licensed()) return false;
       if (running) return true;
+      if (paused()) return false;
       if (!clickTopTask()) return false;
       running = true;
       continueFlow();
@@ -1004,6 +1100,7 @@
         'border:0;border-radius:12px;background:#e8501a;color:#fff;font:600 14px sans-serif;';
       b.addEventListener('click', () => {
         if (!licensed()) alert('Cần nhập key hợp lệ trong bảng điều khiển');
+        else if (paused()) alert('Đang tạm nghỉ để giữ an toàn tài khoản, đợi hết thời gian rồi tự chạy lại');
         else if (!runOnce()) alert('Chưa thấy nhiệm vụ nào');
       });
       document.body.appendChild(b);
@@ -1189,11 +1286,13 @@
         pageTextCache = (document.body.textContent || '').normalize('NFC').toLowerCase().replace(/\s+/g, ' ');
       }
       const has = (needle) => pageTextCache.includes(needle);
-      if (has('không thể bắt đầu nhiệm vụ')) checkStartError();
+      if (has('tạm nghỉ để giữ an toàn') || readPause()) checkPause();
+      const onBreak = pausedNow() || has('tạm nghỉ để giữ an toàn');
+      if (!onBreak && has('không thể bắt đầu nhiệm vụ')) checkStartError();
       else startErrSince = 0;
-      if (has('bạn đang làm một nhiệm vụ khác')) checkOtherTask();
+      if (!onBreak && has('bạn đang làm một nhiệm vụ khác')) checkOtherTask();
       else otherTaskSince = 0;
-      if (has('bạn đã nhận nhiệm vụ này rồi')) checkAlreadyClaimed();
+      if (!onBreak && has('bạn đã nhận nhiệm vụ này rồi')) checkAlreadyClaimed();
       else claimedSince = 0;
       const btn = document.getElementById('pr-top-task-btn');
       if (btn) {
@@ -1250,7 +1349,7 @@
       runVerify();
       tryAuto();
     };
-    dbg('pr.social khởi động v0.8.1, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
+    dbg('pr.social khởi động v0.8.3, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
     addButton();
     runVerify();
     const started = Date.now();
