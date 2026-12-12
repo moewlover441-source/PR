@@ -10,7 +10,13 @@
     verifyPattern: /^Kiểm tra lượt theo dõi/i,
     nextPattern: /^Nhiệm vụ tiếp theo/i,
     soldOutPattern: /^(Đã hết chỗ|Đã hết nội dung bình luận)/i,
-    maxSoldOutStreak: 40,
+    soldOutReloadAt: 10,
+    pollMs: 250,
+    afterVerifyMs: 800,
+    settleMs: 400,
+
+    autoSelectInstagramTab: true,
+    tabSelectMaxAttempts: 3,
 
     retryOnVerifyBusy: true,
     verifyBusyPattern: /^Hệ thống kiểm tra đang bận/i,
@@ -94,6 +100,31 @@
   const RELOAD_KEY = 'claimedReloads'; // { n, ts }                 số lần tải lại vì "đã nhận nhiệm vụ này rồi"
   const RETRY_KEY = 'startErrorRetries'; // { n, ts }               số lần bấm Thử lại vì "không thể bắt đầu nhiệm vụ"
   const OTHER_TASK_KEY = 'otherTaskClicks'; // { n, ts }             số lần bấm Mở nhiệm vụ đó vì "đang làm một nhiệm vụ khác"
+
+  const SPEED_KEY = 'speedLevel';
+  const SPEED_FACTORS = [1, 0.7, 0.5, 0.35, 0.2];
+  const BASE_DELAYS = {
+    stepDelayMs: CONFIG.stepDelayMs,
+    returnDelayMs: CONFIG.returnDelayMs,
+    pollMs: CONFIG.pollMs,
+    afterVerifyMs: CONFIG.afterVerifyMs,
+    settleMs: CONFIG.settleMs,
+  };
+  const DELAY_FLOORS = { stepDelayMs: 60, returnDelayMs: 700, pollMs: 80, afterVerifyMs: 250, settleMs: 120 };
+  const clampSpeed = (n) => Math.min(SPEED_FACTORS.length, Math.max(1, Math.round(Number(n)) || 1));
+  const readSpeed = () => clampSpeed(GM_getValue(SPEED_KEY, 1));
+  const applySpeed = (level) => {
+    const factor = SPEED_FACTORS[clampSpeed(level) - 1];
+    for (const key of Object.keys(BASE_DELAYS)) {
+      CONFIG[key] = factor === 1 ? BASE_DELAYS[key] : Math.max(DELAY_FLOORS[key], Math.round(BASE_DELAYS[key] * factor));
+    }
+  };
+  const speedText = (level) => {
+    const n = clampSpeed(level);
+    if (n === 1) return 'Mức 1/' + SPEED_FACTORS.length + ' · mặc định (chậm nhất)';
+    if (n === SPEED_FACTORS.length) return 'Mức ' + n + '/' + SPEED_FACTORS.length + ' · nhanh nhất';
+    return 'Mức ' + n + '/' + SPEED_FACTORS.length;
+  };
 
   const STATS_KEY = 'panelStats';
   const POS_KEY = 'panelPos';
@@ -335,6 +366,7 @@
     const BLUE_LIGHT = '#9cc7ff';
     let box = null;
     let valueEls = {};
+    let sliderEl = null;
 
     const build = () => {
       box = document.createElement('div');
@@ -371,6 +403,7 @@
         ['done', 'ĐÃ HOÀN THÀNH'],
         ['error', 'LỖI'],
         ['status', 'TRẠNG THÁI'],
+        ['speed', 'TỐC ĐỘ'],
         ['lic', 'KEY'],
       ];
       valueEls = {};
@@ -385,6 +418,21 @@
         row.append(l, v);
         body.append(row);
       }
+      sliderEl = document.createElement('input');
+      sliderEl.type = 'range';
+      sliderEl.min = '1';
+      sliderEl.max = String(SPEED_FACTORS.length);
+      sliderEl.step = '1';
+      sliderEl.value = String(readSpeed());
+      sliderEl.style.cssText = 'width:100%;margin:6px 0 0;accent-color:' + BLUE_LIGHT + ';';
+      sliderEl.addEventListener('input', () => {
+        const level = clampSpeed(sliderEl.value);
+        GM_setValue(SPEED_KEY, level);
+        applySpeed(level);
+        valueEls.speed.textContent = speedText(level);
+      });
+      valueEls.speed.parentElement.append(sliderEl);
+      valueEls.speed.textContent = speedText(readSpeed());
       const keyRow = document.createElement('div');
       keyRow.style.cssText = 'display:flex;gap:6px;';
       const keyInput = document.createElement('input');
@@ -490,6 +538,12 @@
     GM_addValueChangeListener(STATS_KEY, (_n, _o, value, remote) => {
       if (remote && value) renderPanel(value);
     });
+    GM_addValueChangeListener(SPEED_KEY, (_n, _o, value) => {
+      const level = clampSpeed(value);
+      applySpeed(level);
+      if (sliderEl) sliderEl.value = String(level);
+      if (valueEls.speed) valueEls.speed.textContent = speedText(level);
+    });
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -539,7 +593,7 @@
         }
       };
       observer = new MutationObserver(check);
-      timer = setInterval(check, 250);
+      timer = setInterval(check, CONFIG.pollMs);
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
       check();
     });
@@ -655,6 +709,17 @@
       }
     };
 
+    const reloadFresh = (reason) => {
+      soldOutStreak = 0;
+      dbg('[pr.social] ' + reason + ', tải lại trang và chạy lại từ đầu');
+      setStatus(reason + ', tải lại trang và chạy lại từ đầu');
+      GM_deleteValue(FOLLOW_KEY);
+      GM_deleteValue(VERIFY_KEY);
+      GM_deleteValue(RETURN_KEY);
+      closeIgTab();
+      setTimeout(() => location.reload(), CONFIG.stepDelayMs);
+    };
+
     let running = false;
     let soldOutStreak = 0;
     const soldOutVisible = () =>
@@ -748,9 +813,8 @@
           soldOutStreak += 1;
           dbg('[pr.social] Đã hết chỗ (lần ' + soldOutStreak + '), bấm Nhiệm vụ tiếp theo');
           setStatus('Nhiệm vụ hết chỗ hoặc hết nội dung, đang đổi nhiệm vụ khác');
-          if (soldOutStreak > CONFIG.maxSoldOutStreak) {
-            dbg('[pr.social] hết chỗ liên tiếp quá nhiều lần, dừng');
-            reportError('Hết chỗ liên tiếp ' + CONFIG.maxSoldOutStreak + ' lần, đã dừng');
+          if (soldOutStreak >= CONFIG.soldOutReloadAt) {
+            reloadFresh('Hết chỗ liên tiếp ' + soldOutStreak + ' lần');
             return;
           }
           const nextBtn = findNextButton();
@@ -854,6 +918,105 @@
       }
     };
 
+    const TAB_LABEL_RE = /^(\d+|\+\d+|Tất cả)$/i;
+    const findTabRow = () => {
+      const matched = [...document.querySelectorAll('body *')].filter((el) => {
+        if (!isVisible(el)) return false;
+        const r = el.getBoundingClientRect();
+        if (r.top < -600 || r.top > 420 || r.height < 36 || r.height > 140 || r.width < 44 || r.width > 340) return false;
+        if (flat(el.textContent || '').length > 10) return false;
+        return !!el.querySelector('img,svg');
+      });
+      const set = new Set(matched);
+      for (const m of matched) {
+        const parent = m.parentElement;
+        if (!parent) continue;
+        const cells = [...parent.children].filter((c) => set.has(c));
+        if (cells.length < 3) continue;
+        if (cells.filter((c) => TAB_LABEL_RE.test(flat(c.textContent || ''))).length >= 2) return cells;
+      }
+      return null;
+    };
+    const instagramSelected = () =>
+      [...document.querySelectorAll('body *')].some((el) => {
+        if (!isLeaf(el) || !/^Instagram$/.test(leafText(el)) || !isVisible(el)) return false;
+        const top = el.getBoundingClientRect().top;
+        return top > -600 && top < 700;
+      });
+
+    let tabDone = false;
+    let tabGaveUp = false;
+    let tabLock = false;
+    let tabAttempts = 0;
+    let tabLastTry = 0;
+    let tabMiss = 0;
+    const needTab = (countMiss = false) => {
+      if (!CONFIG.autoSelectInstagramTab || tabDone || tabGaveUp) return false;
+      if (instagramSelected()) {
+        tabDone = true;
+        return false;
+      }
+      if (findTabRow()) return true;
+      if (countMiss) {
+        tabMiss += 1;
+        if (tabMiss >= 24) tabGaveUp = true;
+      }
+      return false;
+    };
+    const pollUntil = async (fn, ms) => {
+      const began = Date.now();
+      while (Date.now() - began < ms) {
+        if (fn()) return true;
+        await sleep(120);
+      }
+      return fn();
+    };
+    const trySelectTab = async () => {
+      tabLock = true;
+      tabAttempts += 1;
+      tabLastTry = Date.now();
+      try {
+        const cells = findTabRow();
+        if (!cells) return;
+        setStatus('Đang chọn tab Instagram');
+        const bySignal = cells.find((c) => /instagram/i.test(c.outerHTML));
+        const order = bySignal
+          ? [bySignal]
+          : cells.filter((c) => {
+              const t = flat(c.textContent || '');
+              return !/^Tất cả$/i.test(t) && !t.startsWith('+');
+            });
+        for (const cell of order) {
+          const target = cell.matches('button,[role="tab"],[role="button"],a')
+            ? cell
+            : cell.querySelector('button,[role="tab"],[role="button"],a') || cell;
+          dbg('[pr.social] thử chọn tab:', flat(cell.textContent || ''), bySignal ? '(nhận bằng biểu tượng Instagram)' : '(thử lần lượt)');
+          target.click();
+          if (await pollUntil(instagramSelected, 1500)) {
+            tabDone = true;
+            setStatus('Đã chọn tab Instagram');
+            tryAuto();
+            return;
+          }
+          pressElement(target);
+          if (await pollUntil(instagramSelected, 1500)) {
+            tabDone = true;
+            setStatus('Đã chọn tab Instagram');
+            tryAuto();
+            return;
+          }
+        }
+        if (tabAttempts >= CONFIG.tabSelectMaxAttempts) {
+          tabGaveUp = true;
+          reportError('Không chọn được tab Instagram sau ' + tabAttempts + ' lần thử');
+          dbg('[pr.social] không chọn được tab Instagram, chạy tiếp không cần tab');
+          tryAuto();
+        }
+      } finally {
+        tabLock = false;
+      }
+    };
+
     const startCurrent = () => {
       if (running || !licensed() || paused()) return;
       running = true;
@@ -892,8 +1055,8 @@
         }
         if (found.kind === 'soldout') {
           soldOutStreak += 1;
-          if (soldOutStreak > CONFIG.maxSoldOutStreak) {
-            reportError('Hết chỗ liên tiếp ' + CONFIG.maxSoldOutStreak + ' lần, đã dừng');
+          if (soldOutStreak >= CONFIG.soldOutReloadAt) {
+            reloadFresh('Hết chỗ liên tiếp ' + soldOutStreak + ' lần');
             return;
           }
         }
@@ -909,6 +1072,7 @@
       if (!licensed()) return false;
       if (running) return true;
       if (paused()) return false;
+      if (needTab()) return false;
       if (!clickTopTask()) return false;
       running = true;
       continueFlow();
@@ -1006,7 +1170,7 @@
         else if (attempt === 3 && typeof Touch === 'function' && typeof TouchEvent === 'function') touchElement(el);
         else pressElement(el);
 
-        await sleep(400);
+        await sleep(CONFIG.settleMs);
         let absentSince = 0;
         const began = Date.now();
         let gone = false;
@@ -1070,11 +1234,11 @@
             setStatus('Đã bấm Kiểm tra, chờ Nhiệm vụ tiếp theo');
             v.click();
             verifyClicked = true;
-            await sleep(800);
+            await sleep(CONFIG.afterVerifyMs);
             continue;
           }
         }
-        await sleep(250);
+        await sleep(CONFIG.pollMs);
       }
       if (!next) {
         verifying = false;
@@ -1422,6 +1586,21 @@
       const has = (needle) => pageTextCache.includes(needle);
       if (has('tạm nghỉ để giữ an toàn') || readPause()) checkPause();
       const onBreak = pausedNow() || has('tạm nghỉ để giữ an toàn');
+      if (
+        CONFIG.autoSelectInstagramTab &&
+        !tabDone &&
+        !tabGaveUp &&
+        !tabLock &&
+        !running &&
+        !verifying &&
+        !onBreak &&
+        licensed() &&
+        location.pathname.startsWith('/tasks') &&
+        Date.now() - tabLastTry > 3000 &&
+        needTab(true)
+      ) {
+        trySelectTab();
+      }
       if (!onBreak && has('không thể bắt đầu nhiệm vụ')) checkStartError();
       else startErrSince = 0;
       if (!onBreak && has('bạn đang làm một nhiệm vụ khác')) checkOtherTask();
@@ -1487,7 +1666,7 @@
       runVerify();
       tryAuto();
     };
-    dbg('pr.social khởi động v0.8.6, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
+    dbg('pr.social khởi động v0.9.1, cờ KT=' + !!readFlag(VERIFY_KEY) + ' cờ về=' + !!readFlag(RETURN_KEY) + ' path=' + location.pathname);
     addButton();
     runVerify();
     const started = Date.now();
@@ -1660,6 +1839,7 @@
     dbg('[pr.social] vẫn còn ở Instagram sau khi lùi lại, không chuyển hướng; bấm nút quay lại thủ công, cờ kiểm tra vẫn còn');
   };
 
+  applySpeed(readSpeed());
   mountPanel();
   startLicense();
   if (location.hostname === 'pr.social') runPrSocial();
